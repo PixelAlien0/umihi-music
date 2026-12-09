@@ -1,0 +1,380 @@
+package ca.ilianokokoro.umihi.music.ui.screens.home
+
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import ca.ilianokokoro.umihi.music.R
+import ca.ilianokokoro.umihi.music.core.ApiResult
+import ca.ilianokokoro.umihi.music.core.Constants
+import ca.ilianokokoro.umihi.music.core.appContainer
+import ca.ilianokokoro.umihi.music.core.helpers.LogHelper.printe
+import ca.ilianokokoro.umihi.music.core.managers.PlayerManager
+import ca.ilianokokoro.umihi.music.data.repositories.DatastoreRepository
+import ca.ilianokokoro.umihi.music.data.repositories.PlaylistRepository
+import ca.ilianokokoro.umihi.music.models.Playlist
+import ca.ilianokokoro.umihi.music.models.PlaylistDownloadState
+import ca.ilianokokoro.umihi.music.models.PlaylistInfo
+import ca.ilianokokoro.umihi.music.models.UmihiSettings
+import ca.ilianokokoro.umihi.music.models.enums.Privacy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
+
+class HomeViewModel(
+    private val application: Application,
+    private val playlistRepository: PlaylistRepository,
+    private val datastoreRepository: DatastoreRepository,
+) : AndroidViewModel(application) {
+    private val _uiState = MutableStateFlow(HomeState())
+    val uiState = _uiState.asStateFlow()
+
+
+    init {
+        viewModelScope.launch {
+            try {
+                val playlistDisplay = withTimeoutOrNull(5.seconds) {
+                    datastoreRepository.getSettings().playlistDisplay
+                }
+                if (playlistDisplay != null) {
+                    _uiState.update { currentState -> currentState.copy(playlistDisplay = playlistDisplay) }
+                }
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+        getPlaylists()
+    }
+
+    fun getPlaylists() {
+        viewModelScope.launch {
+            getPlaylistsSuspend()
+        }
+    }
+
+    fun refreshPlaylists() {
+        viewModelScope.launch {
+            _uiState.update { currentState ->
+                currentState.copy(isRefreshing = true)
+            }
+
+            try {
+                refreshPlaylistsOnce()
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            } finally {
+                _uiState.update { currentState ->
+                    currentState.copy(isRefreshing = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshPlaylistsOnce() {
+        val settings = datastoreRepository.getSettings()
+
+        val apiResult = playlistRepository.retrieveAll(settings)
+            .first { result ->
+                result is ApiResult.Success || result is ApiResult.Error
+            }
+
+        val playlists = when (apiResult) {
+            is ApiResult.Success -> apiResult.data.toMutableList()
+            is ApiResult.Error -> emptyList()
+            ApiResult.Loading -> return
+        }
+
+        applyPlaylistFiltersAndUpdateState(
+            playlists = playlists,
+            settings = settings
+        )
+    }
+
+    suspend fun getPlaylistsSuspend() {
+        try {
+            val settings = withTimeoutOrNull(5.seconds) {
+                datastoreRepository.getSettings()
+            } ?: UmihiSettings.default()
+
+            playlistRepository.retrieveAll(settings).collect { apiResult ->
+                when (apiResult) {
+                    ApiResult.Loading -> {
+                        _uiState.update { currentState ->
+                            currentState.copy(screenState = ScreenState.Loading)
+                        }
+                    }
+
+                    is ApiResult.Success -> {
+                        val playlists = apiResult.data.toMutableList()
+                        applyPlaylistFiltersAndUpdateState(playlists, settings)
+                    }
+
+                    is ApiResult.Error -> {
+                        printe(
+                            message = "Failed to load playlists",
+                            exception = apiResult.exception
+                        )
+                        applyPlaylistFiltersAndUpdateState(
+                            playlists = emptyList(),
+                            settings = settings
+                        )
+                    }
+                }
+            }
+        } catch (ex: Exception) {
+            if (ex is CancellationException && ex !is TimeoutCancellationException) {
+                throw ex
+            }
+            printe(message = ex.toString(), exception = ex)
+            _uiState.update { currentState ->
+                currentState.copy(screenState = ScreenState.Error(ex))
+            }
+        }
+    }
+
+    private suspend fun applyPlaylistFiltersAndUpdateState(
+        playlists: List<PlaylistInfo>,
+        settings: UmihiSettings
+    ) {
+        val mutablePlaylists = playlists.toMutableList()
+        val downloadedCount = try {
+            withTimeoutOrNull(5.seconds) {
+                playlistRepository.getDownloadedSongsCount()
+            } ?: 0
+        } catch (ex: Exception) {
+            if (ex is CancellationException && ex !is TimeoutCancellationException) {
+                throw ex
+            }
+            printe(message = ex.toString(), exception = ex)
+            0
+        }
+        val downloadedPlaylist = PlaylistInfo(
+            id = Constants.Downloads.DOWNLOADED_PLAYLIST_ID,
+            title = application.getString(R.string.downloaded),
+            downloadState = PlaylistDownloadState.DOWNLOADED,
+        )
+        downloadedPlaylist.songCount = downloadedCount
+
+        mutablePlaylists.add(0, downloadedPlaylist)
+
+        val historyCount = try {
+            withTimeoutOrNull(5.seconds) {
+                playlistRepository.getHistoryCount()
+            } ?: 0
+        } catch (ex: Exception) {
+            if (ex is CancellationException && ex !is TimeoutCancellationException) {
+                throw ex
+            }
+            printe(message = ex.toString(), exception = ex)
+            0
+        }
+        if (historyCount > 0) {
+            val historyPlaylist = PlaylistInfo(
+                id = Constants.History.HISTORY_PLAYLIST_ID,
+                title = application.getString(R.string.recently_played),
+            ).apply {
+                songCount = historyCount
+            }
+            mutablePlaylists.add(1, historyPlaylist)
+        }
+
+        _uiState.update { currentState ->
+            currentState.copy(
+                screenState = ScreenState.LoggedIn(
+                    playlistInfos = mutablePlaylists,
+                    isLoggedIn = settings.cookies.isNotEmpty()
+                )
+            )
+        }
+    }
+
+    fun createPlaylist(
+        title: String,
+        description: String,
+        privacy: Privacy,
+        isLocal: Boolean = false,
+    ) {
+        viewModelScope.launch {
+            try {
+                val settings = datastoreRepository.getSettings()
+
+                if (isLocal || settings.cookies.isEmpty()) {
+                    val created = playlistRepository.createLocalPlaylist(title)
+                    val currentState = _uiState.value.screenState
+                    if (currentState is ScreenState.LoggedIn) {
+                        val updatedPlaylists = currentState.playlistInfos
+                            .toMutableList()
+                            .apply {
+                                add(index = 2.coerceAtMost(size), element = created)
+                            }
+                        _uiState.update {
+                            it.copy(
+                                screenState = currentState.copy(
+                                    playlistInfos = updatedPlaylists
+                                )
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+                playlistRepository.create(title, description, privacy, settings)
+                    .collect { apiResult ->
+                        if (apiResult !is ApiResult.Success || apiResult.data == null) {
+                            return@collect
+                        }
+
+                        val currentState = _uiState.value.screenState
+                        if (currentState !is ScreenState.LoggedIn) {
+                            return@collect
+                        }
+
+                        val updatedPlaylists = currentState.playlistInfos
+                            .toMutableList()
+                            .apply {
+                                add(index = 2.coerceAtMost(size), element = apiResult.data)
+                            }
+
+                        _uiState.update {
+                            it.copy(
+                                screenState = currentState.copy(
+                                    playlistInfos = updatedPlaylists
+                                )
+                            )
+                        }
+                    }
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+    }
+
+    fun playPlaylist(playlistInfo: PlaylistInfo, shuffle: Boolean = false) {
+        viewModelScope.launch {
+            try {
+                val settings = datastoreRepository.getSettings()
+                val result = playlistRepository.retrieveOne(Playlist(playlistInfo), settings)
+                    .first { it is ApiResult.Success || it is ApiResult.Error }
+
+                if (result is ApiResult.Success) {
+                    if (shuffle) {
+                        PlayerManager.shufflePlaylist(result.data)
+                    } else {
+                        PlayerManager.playPlaylist(result.data)
+                    }
+                }
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+    }
+
+    fun hidePlaylist(playlistInfo: PlaylistInfo) {
+        viewModelScope.launch {
+            try {
+                playlistRepository.hidePlaylist(playlistInfo).collect { result ->
+                    if (result is ApiResult.Success) {
+                        removePlaylistsFromList(setOf(playlistInfo.id))
+                    }
+                }
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+    }
+
+    fun deletePlaylist(playlistInfo: PlaylistInfo) {
+        viewModelScope.launch {
+            try {
+                val settings = datastoreRepository.getSettings()
+                if (!playlistInfo.isLocalPlaylist && settings.cookies.isEmpty()) {
+                    return@launch
+                }
+                playlistRepository.delete(playlistInfo, settings).collect { result ->
+                    if (result is ApiResult.Success) {
+                        removePlaylistsFromList(setOf(playlistInfo.id))
+                    }
+                }
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+    }
+
+    fun removeFromLibrary(playlistInfo: PlaylistInfo) {
+        viewModelScope.launch {
+            try {
+                val settings = datastoreRepository.getSettings()
+                if (settings.cookies.isEmpty()) {
+                    return@launch
+                }
+                playlistRepository.removeFromLibrary(playlistInfo, settings).collect { result ->
+                    if (result is ApiResult.Success) {
+                        removePlaylistsFromList(setOf(playlistInfo.id))
+                    }
+                }
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+    }
+
+    fun removePlaylistsFromList(playlistIds: Set<String>) {
+        _uiState.update { currentState ->
+            val loggedIn = currentState.screenState as? ScreenState.LoggedIn
+                ?: return@update currentState
+
+            currentState.copy(
+                screenState = loggedIn.copy(
+                    playlistInfos = loggedIn.playlistInfos.filterNot { playlist ->
+                        playlist.id in playlistIds
+                    }
+                )
+            )
+        }
+    }
+
+    fun cyclePlaylistDisplay() {
+        val nextPlaylistDisplay = _uiState.value.playlistDisplay.next()
+        _uiState.update { currentState ->
+            currentState.copy(playlistDisplay = nextPlaylistDisplay)
+        }
+
+        viewModelScope.launch {
+            try {
+                datastoreRepository.save(
+                    DatastoreRepository.PreferenceKeys.PLAYLIST_DISPLAY,
+                    nextPlaylistDisplay.name
+                )
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (ex: Exception) {
+                printe(message = ex.toString(), exception = ex)
+            }
+        }
+    }
+
+    companion object {
+        fun Factory(application: Application): ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                val container = application.appContainer
+                HomeViewModel(
+                    application = application,
+                    playlistRepository = container.playlistRepository,
+                    datastoreRepository = container.datastoreRepository,
+                )
+            }
+        }
+    }
+}
